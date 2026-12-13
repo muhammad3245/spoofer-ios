@@ -68,10 +68,20 @@ final class SpooferProCoreTests: XCTestCase {
         let engine = TransitSimulationEngine()
         engine.initialize(selectedItinerary: itinerary, mode: .waitForSchedule, currentEpochSec: 1_000_000)
 
-        let waitingTick = engine.tick(deltaMs: 1000)
+        // First ticks simulate entering Downtown Terminal stairs while departure wait is armed
+        let entryTick = engine.tick(deltaMs: 1000)
+        XCTAssertNotNil(entryTick)
+        XCTAssertEqual(entryTick?.playbackState.stairPhase, .ascending)
+        XCTAssertTrue(entryTick?.playbackState.isWaitingForDeparture == true)
+
+        // Once on the platform, it holds at 0 m/s counting down until scheduled departure
+        var waitingTick = entryTick
+        for _ in 0..<8 {
+            waitingTick = engine.tick(deltaMs: 1000)
+        }
         XCTAssertNotNil(waitingTick)
         XCTAssertTrue(waitingTick!.playbackState.isWaitingForDeparture)
-        XCTAssertGreaterThan(waitingTick!.playbackState.waitRemainingSeconds, 50)
+        XCTAssertGreaterThan(waitingTick!.playbackState.waitRemainingSeconds, 40)
         XCTAssertEqual(waitingTick!.speedMps, 0.0)
     }
 
