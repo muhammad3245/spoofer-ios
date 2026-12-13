@@ -101,7 +101,7 @@ public struct TransitStop: Codable, Equatable, Hashable, Sendable {
 
     public init(
         name: String,
-        code: String? = nullOrEmpty(),
+        code: String? = nil,
         location: GeoPoint,
         arrivalEpochSec: Int64? = nil,
         departureEpochSec: Int64? = nil,
@@ -116,8 +116,6 @@ public struct TransitStop: Codable, Equatable, Hashable, Sendable {
         self.isRealTime = isRealTime
         self.stopId = stopId
     }
-
-    private static func nullOrEmpty() -> String? { nil }
 }
 
 public struct TransitLeg: Codable, Equatable, Sendable {
