@@ -173,15 +173,18 @@ final class SpoofSession: ObservableObject {
         }
     }
     @Published var googleMapsApiKey: String = "" { didSet { saveSettings() } }
+    @Published var lowBatteryGuardEnabled: Bool = true { didSet { saveSettings() } }
     @Published var autoUpdateOnLaunch: Bool = true { didSet { saveSettings() } }
     @Published var availableUpdate: UpdateCheckResult?
     @Published var updateCheckInProgress = false
+    @Published var lowBatteryTriggered = false
 
     private var resendTimer: Timer?
     private var healthTimer: Timer?
     private var joystickTimer: Timer?
     private var movementTask: Task<Void, Never>?
     private var livePollTask: Task<Void, Never>?
+    private var batteryObserver: NSObjectProtocol?
     private var backgroundTask = UIBackgroundTaskIdentifier.invalid
     private var joystickVector: CGVector = .zero
     private let locationKeeper = BackgroundKeepAlive()
@@ -204,6 +207,7 @@ final class SpoofSession: ObservableObject {
     init() {
         loadPersistedState()
         configureKeepAliveCallbacks()
+        configureBatteryMonitor()
         if autoUpdateOnLaunch {
             Task { await checkForUpdatesIfNeeded() }
         }
@@ -249,6 +253,50 @@ final class SpoofSession: ObservableObject {
             Task {
                 await pushCoordinateToEngine(sim, pairing: pairing, markRecent: false, label: nil)
             }
+        }
+    }
+
+    func warmTunnelOnWiFi(pairing: PairingStore) {
+        guard pairing.hasPairingFile else {
+            lastError = "Pair or import an RPPairing file in Settings first."
+            return
+        }
+        guard let anchor = pin ?? locationKeeper.lastKnownCoordinate ?? simulated else {
+            lastError = "Drop a pin or allow location so SpooferPro can anchor your tunnel."
+            return
+        }
+        teleport(to: anchor, pairing: pairing, label: "Tunnel Warm Anchor")
+    }
+
+    private func configureBatteryMonitor() {
+        UIDevice.current.isBatteryMonitoringEnabled = true
+        batteryObserver = NotificationCenter.default.addObserver(
+            forName: UIDevice.batteryLevelDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.evaluateLowBatteryGuard() }
+        }
+    }
+
+    private func evaluateLowBatteryGuard() {
+        guard lowBatteryGuardEnabled, isSpoofing else {
+            lowBatteryTriggered = false
+            return
+        }
+        let level = UIDevice.current.batteryLevel
+        let state = UIDevice.current.batteryState
+        guard level > 0, level <= 0.10, state == .unplugged else {
+            lowBatteryTriggered = false
+            return
+        }
+        if !lowBatteryTriggered && (playbackKind == .route || playbackKind == .transit || playbackKind == .routine) {
+            lowBatteryTriggered = true
+            isPaused = true
+            postNotification(
+                title: "Low Battery Guard Active (10%)",
+                body: "Paused movement to protect your static anchor and keep the spoofed GPS alive."
+            )
         }
     }
 
@@ -1033,6 +1081,12 @@ final class SpoofSession: ObservableObject {
             level: sidewalkSide == .center ? .warning : .good
         ))
 
+        items.append(SecurityAuditItem(
+            title: "Low Battery Protection",
+            detail: lowBatteryGuardEnabled ? "Good: Pauses routes at ≤10% battery to preserve static anchor" : "Notice: Off — high-speed movement will continue on low battery",
+            level: lowBatteryGuardEnabled ? .good : .warning
+        ))
+
         return SecurityAuditReport(items: items)
     }
 
@@ -1056,6 +1110,7 @@ final class SpoofSession: ObservableObject {
         var speedMultiplier: Double = 1.0
         var transitTimingMode: TransitTimingMode = .waitForSchedule
         var googleMapsApiKey: String = ""
+        var lowBatteryGuardEnabled: Bool = true
         var autoUpdateOnLaunch: Bool = true
     }
 
@@ -1070,6 +1125,7 @@ final class SpoofSession: ObservableObject {
             speedMultiplier: speedMultiplier,
             transitTimingMode: transitTimingMode,
             googleMapsApiKey: googleMapsApiKey,
+            lowBatteryGuardEnabled: lowBatteryGuardEnabled,
             autoUpdateOnLaunch: autoUpdateOnLaunch
         )
         if let data = try? JSONEncoder().encode(s) {
@@ -1110,6 +1166,7 @@ final class SpoofSession: ObservableObject {
             speedMultiplier = s.speedMultiplier
             transitTimingMode = s.transitTimingMode
             googleMapsApiKey = s.googleMapsApiKey
+            lowBatteryGuardEnabled = s.lowBatteryGuardEnabled
             autoUpdateOnLaunch = s.autoUpdateOnLaunch
         }
     }

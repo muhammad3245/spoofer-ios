@@ -14,7 +14,7 @@
 
 ---
 
-## 🧪 Testers Wanted — Experimental Build (`v1.0.0-test.1`)
+## 🧪 Testers Wanted — Experimental Build (`v1.0.0-test.2`)
 
 This repository is an **early experimental test build** that ports [SpooferPro](https://github.com/muhammad3245/spoofer)'s routing and transit engine onto an open-source, free-sideloadable native iOS UI.
 
@@ -41,8 +41,10 @@ This repository is an **early experimental test build** that ports [SpooferPro](
 - **Worldwide Search & Universal Link Paste:** Searches via Apple Maps + ArcGIS World + Nominatim + Photon, and directly parses Google Maps URLs (`@lat,lon`, `!3d!4d`, `maps.app.goo.gl`), Apple Maps links, OpenStreetMap links, `geo:` URIs, and DMS coordinates.
 - **Sidewalk-Snapped Walking:** Rounds sharp turns with quadratic Bezier curves and snaps walking routes to the left/right curb edge (`±1.5–6.0 m` configurable) instead of floating in the middle of the road.
 - **Realistic Pacing & Static Drift:** Stop & Go intersection pauses, red-light holds, Open-Meteo elevation slope pacing, and micro-jitter drift during static holds.
+- **Wi-Fi to Cellular Handoff Indicator:** Shows live `NWPathMonitor` status (`Tunnel Warm & Ready — safe to switch off Wi-Fi for Cellular` / `Active on Cellular`) plus a one-tap **Warm Tunnel** button on Wi-Fi.
+- **Low Battery Anchor Guard:** Automatically pauses movement at ≤10% battery to protect your static anchor.
 - **Global Live & Scheduled Transit:**
-  - Powered by **Transitous (MOTIS GTFS-RT)**, **Catenary Edelweiss GTFS-RT**, and optional Google Directions API key.
+  - Powered by **Google Maps Live Web**, **Transitous (MOTIS GTFS-RT)**, **Catenary Edelweiss GTFS-RT**, and optional Google Directions API key.
   - **Hold Until Leave:** Stays anchored at origin until departure walk-out time.
   - **Wait for Schedule:** Walks to the station/stop and holds with a live countdown until departure.
   - **Start Early (Adapt):** Holds at the stop with a **Start Bus & Adapt Transfers** button that dynamically updates downstream transfers.

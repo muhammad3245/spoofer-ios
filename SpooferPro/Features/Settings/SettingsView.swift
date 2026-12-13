@@ -174,6 +174,7 @@ struct SettingsView: View {
                     }
 
                     Toggle("Stop & Go Intersections / Red Lights", isOn: $session.stopAndGoEnabled)
+                    Toggle("Low Battery Anchor Guard (≤10%)", isOn: $session.lowBatteryGuardEnabled)
 
                     Picker("Default Transit Mode", selection: $session.transitTimingMode) {
                         ForEach(TransitTimingMode.allCases) { m in Text(m.label).tag(m) }

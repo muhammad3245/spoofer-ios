@@ -23,10 +23,15 @@ actor TransitService {
         async let googleRoutesTask: [TransitItinerary] = googleApiKey.isEmpty
             ? []
             : ((try? await fetchGoogleDirectionsApiTransit(origin: startPt, destination: endPt, apiKey: googleApiKey, departureEpochSec: departureEpochSec, arrivalEpochSec: arrivalEpochSec, sidewalkSide: sidewalkSide, sidewalkOffsetMeters: sidewalkOffsetMeters)) ?? [])
+        async let googleWebTask: [TransitItinerary] = (departureEpochSec == nil && arrivalEpochSec == nil)
+            ? ((try? await fetchGoogleMapsLiveTransit(origin: startPt, destination: endPt, sidewalkSide: sidewalkSide, sidewalkOffsetMeters: sidewalkOffsetMeters)) ?? [])
+            : []
         async let catenaryTask: [TransitItinerary] = (try? await fetchCatenaryEdelweiss(origin: startPt, destination: endPt, departureEpochSec: arrivalEpochSec.map { max(Int64(Date().timeIntervalSince1970), $0 - 2400) } ?? departureEpochSec, sidewalkSide: sidewalkSide, sidewalkOffsetMeters: sidewalkOffsetMeters)) ?? []
 
-        let googleRoutes = await googleRoutesTask
+        let googleApiRoutes = await googleRoutesTask
+        let googleWebRoutes = await googleWebTask
         let catenaryRoutes = await catenaryTask
+        let googleRoutes = googleApiRoutes.isEmpty ? googleWebRoutes : googleApiRoutes
 
         var rawResult: [TransitItinerary]
         if !googleRoutes.isEmpty {
@@ -608,5 +613,217 @@ actor TransitService {
         f2.formatOptions = [.withInternetDateTime]
         if let d = f2.date(from: iso) { return Int64(d.timeIntervalSince1970) }
         return nil
+    }
+
+    // MARK: - Zero-Key Google Maps Live Web Fallback
+
+    private func fetchGoogleMapsLiveTransit(
+        origin: GeoPoint,
+        destination: GeoPoint,
+        sidewalkSide: SidewalkSide,
+        sidewalkOffsetMeters: Double
+    ) async throws -> [TransitItinerary] {
+        let dirUrlStr = "https://www.google.com/maps/dir/?api=1&origin=\(origin.latitude),\(origin.longitude)&destination=\(destination.latitude),\(destination.longitude)&travelmode=transit"
+        guard let dirUrl = URL(string: dirUrlStr) else { return [] }
+        let desktopUA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"
+        var dirReq = URLRequest(url: dirUrl, timeoutInterval: 8)
+        dirReq.setValue(desktopUA, forHTTPHeaderField: "User-Agent")
+        dirReq.setValue("en-US,en;q=0.9", forHTTPHeaderField: "Accept-Language")
+        let (htmlData, dirResp) = try await URLSession.shared.data(for: dirReq)
+        guard let http = dirResp as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+              let html = String(data: htmlData, encoding: .utf8) else { return [] }
+
+        guard let regex = try? NSRegularExpression(pattern: #"(/maps/preview/directions\?[^"\\]+)"#),
+              let match = regex.firstMatch(in: html, range: NSRange(html.startIndex..<html.endIndex, in: html)),
+              let pathRange = Range(match.range(at: 1), in: html) else {
+            return []
+        }
+        let previewPath = String(html[pathRange])
+            .replacingOccurrences(of: "&amp;", with: "&")
+            .replacingOccurrences(of: "\\u003d", with: "=")
+            .replacingOccurrences(of: "\\u0026", with: "&")
+        guard let previewUrl = URL(string: "https://www.google.com\(previewPath)") else { return [] }
+        var preReq = URLRequest(url: previewUrl, timeoutInterval: 8)
+        preReq.setValue(desktopUA, forHTTPHeaderField: "User-Agent")
+        preReq.setValue("en-US,en;q=0.9", forHTTPHeaderField: "Accept-Language")
+        let (rawData, preResp) = try await URLSession.shared.data(for: preReq)
+        guard let preHttp = preResp as? HTTPURLResponse, (200..<300).contains(preHttp.statusCode),
+              var rawStr = String(data: rawData, encoding: .utf8) else { return [] }
+        if rawStr.hasPrefix(")]}'") { rawStr = String(rawStr.dropFirst(4)) }
+        guard let cleanData = rawStr.data(using: .utf8),
+              let root = try? JSONSerialization.jsonObject(with: cleanData) as? [Any],
+              let routesWrapper = root[safeIndex: 0] as? [Any],
+              let routes = routesWrapper[safeIndex: 1] as? [Any] else { return [] }
+
+        return routes.enumerated().compactMap { idx, elem in
+            parseGooglePreviewRoute(index: idx, routeArr: elem as? [Any], origin: origin, destination: destination, sidewalkSide: sidewalkSide, sidewalkOffsetMeters: sidewalkOffsetMeters)
+        }
+    }
+
+    private func parseGooglePreviewRoute(
+        index: Int,
+        routeArr: [Any]?,
+        origin: GeoPoint,
+        destination: GeoPoint,
+        sidewalkSide: SidewalkSide,
+        sidewalkOffsetMeters: Double
+    ) -> TransitItinerary? {
+        guard let routeArr, let summary = routeArr[safeIndex: 0] as? [Any] else { return nil }
+        let durSec = ((summary[safeIndex: 3] as? [Any])?[safeIndex: 0] as? NSNumber)?.intValue ?? 0
+        let distM = ((summary[safeIndex: 2] as? [Any])?[safeIndex: 0] as? NSNumber)?.intValue ?? 0
+        let freqText = summary[safeIndex: 1] as? String
+        let fareText = (summary[safeIndex: 11] as? [Any])?[safeIndex: 1] as? String
+        let timesArr = summary[safeIndex: 5] as? [Any]
+        let startEpoch = ((timesArr?[safeIndex: 0] as? [Any])?[safeIndex: 0] as? NSNumber)?.int64Value ?? Int64(Date().timeIntervalSince1970)
+        let endEpoch = ((timesArr?[safeIndex: 1] as? [Any])?[safeIndex: 0] as? NSNumber)?.int64Value ?? (startEpoch + Int64(durSec))
+
+        guard let outer1 = routeArr[safeIndex: 1] as? [Any],
+              let inner0 = outer1[safeIndex: 0] as? [Any],
+              let rawLegs = inner0[safeIndex: 1] as? [Any] else { return nil }
+
+        let signedOffset = sidewalkSide.signedOffset(meters: sidewalkOffsetMeters)
+        var parsedLegs: [TransitLeg] = []
+        for elem in rawLegs {
+            guard let legArr = elem as? [Any],
+                  let legMeta = legArr[safeIndex: 0] as? [Any] else { continue }
+            let lDur = ((legMeta[safeIndex: 3] as? [Any])?[safeIndex: 0] as? NSNumber)?.intValue ?? 60
+            let lDist = ((legMeta[safeIndex: 2] as? [Any])?[safeIndex: 0] as? NSNumber)?.intValue ?? 0
+            let legTimes = legMeta[safeIndex: 5] as? [Any]
+            let depEpoch = ((legTimes?[safeIndex: 0] as? [Any])?[safeIndex: 0] as? NSNumber)?.int64Value ?? startEpoch
+            let schedDepEpoch = ((legTimes?[safeIndex: 4] as? [Any])?[safeIndex: 0] as? NSNumber)?.int64Value
+            let arrEpoch = ((legTimes?[safeIndex: 1] as? [Any])?[safeIndex: 0] as? NSNumber)?.int64Value ?? (depEpoch + Int64(lDur))
+
+            if let transitInfo = legArr[safeIndex: 5] as? [Any], transitInfo.count >= 2 {
+                let depStopArr = transitInfo[safeIndex: 0] as? [Any]
+                let arrStopArr = transitInfo[safeIndex: 1] as? [Any]
+                let depCoord = extractGooglePreviewCoord(depStopArr?[safeIndex: 4])
+                let arrCoord = extractGooglePreviewCoord(arrStopArr?[safeIndex: 4])
+                var interStops: [TransitStop] = []
+                if let rawInter = transitInfo[safeIndex: 7] as? [Any] {
+                    for sElem in rawInter {
+                        guard let sArr = sElem as? [Any],
+                              let sCoord = extractGooglePreviewCoord(sArr[safeIndex: 4]) else { continue }
+                        let sArrE = ((sArr[safeIndex: 2] as? [Any])?[safeIndex: 0] as? NSNumber)?.int64Value
+                        let sDepE = ((sArr[safeIndex: 3] as? [Any])?[safeIndex: 0] as? NSNumber)?.int64Value
+                        interStops.append(TransitStop(
+                            name: (sArr[safeIndex: 0] as? String) ?? "Stop",
+                            code: sArr[safeIndex: 1] as? String,
+                            location: sCoord,
+                            arrivalEpochSec: sArrE,
+                            departureEpochSec: sDepE,
+                            isRealTime: true
+                        ))
+                    }
+                }
+                let chips = legMeta[safeIndex: 14] as? [Any]
+                let modeDesc = (((chips?[safeIndex: 0] as? [Any])?[safeIndex: 2] as? [Any])?[safeIndex: 3] as? String) ?? ""
+                let lineShort = ((chips?[safeIndex: 1] as? [Any])?[safeIndex: 1] as? [Any])?[safeIndex: 0] as? String
+                let colorHex = ((chips?[safeIndex: 1] as? [Any])?[safeIndex: 1] as? [Any])?[safeIndex: 2] as? String
+                let textHex = ((chips?[safeIndex: 1] as? [Any])?[safeIndex: 1] as? [Any])?[safeIndex: 3] as? String
+                let headsign = ((chips?[safeIndex: 2] as? [Any])?[safeIndex: 1] as? [Any])?[safeIndex: 0] as? String
+                let poly = [depCoord].compactMap { $0 } + interStops.map(\.location) + [arrCoord].compactMap { $0 }
+                let delayMin = schedDepEpoch.flatMap { $0 > 0 ? Int((depEpoch - $0) / 60) : nil }
+                parsedLegs.append(TransitLeg(
+                    mode: mapGoogleModeDesc(modeDesc),
+                    lineShortName: lineShort,
+                    lineName: lineShort,
+                    headsign: headsign,
+                    colorHex: colorHex,
+                    textColorHex: textHex,
+                    durationSeconds: lDur,
+                    distanceMeters: max(lDist, Int(GeoMath.totalDistance(poly))),
+                    startEpochSec: depEpoch,
+                    endEpochSec: arrEpoch,
+                    isRealTime: true,
+                    delayMinutes: delayMin,
+                    boardingStop: depCoord.map { TransitStop(name: (depStopArr?[safeIndex: 0] as? String) ?? "Boarding Stop", code: depStopArr?[safeIndex: 1] as? String, location: $0, departureEpochSec: depEpoch, isRealTime: true) },
+                    alightingStop: arrCoord.map { TransitStop(name: (arrStopArr?[safeIndex: 0] as? String) ?? "Alighting Stop", code: arrStopArr?[safeIndex: 1] as? String, location: $0, arrivalEpochSec: arrEpoch, isRealTime: true) },
+                    intermediateStops: interStops,
+                    polyline: poly
+                ))
+            } else {
+                var walkPts: [GeoPoint] = []
+                if let walkSteps = legArr[safeIndex: 1] as? [Any] {
+                    for sElem in walkSteps {
+                        let meta = (sElem as? [Any])?[safeIndex: 0] as? [Any]
+                        let cc = meta?[safeIndex: 7] as? [Any]
+                        let c = extractGooglePreviewCoord(cc?[safeIndex: 2])
+                            ?? extractGooglePreviewCoord((cc?[safeIndex: 1] as? [Any])?[safeIndex: 1])
+                        if let c {
+                            if let prev = walkPts.last {
+                                if GeoMath.distanceMeters(from: prev, to: c) > 3.0 { walkPts.append(c) }
+                            } else {
+                                walkPts.append(c)
+                            }
+                        }
+                    }
+                }
+                if walkPts.count >= 2 {
+                    walkPts = PolylineSmoother.roundCorners(walkPts)
+                    if abs(signedOffset) > 0.1 {
+                        walkPts = PolylineSmoother.offsetToSidewalk(walkPts, lateralMeters: signedOffset)
+                    }
+                }
+                parsedLegs.append(TransitLeg(
+                    mode: .walk,
+                    durationSeconds: lDur,
+                    distanceMeters: lDist > 0 ? lDist : Int(GeoMath.totalDistance(walkPts)),
+                    startEpochSec: depEpoch,
+                    endEpochSec: arrEpoch,
+                    polyline: walkPts
+                ))
+            }
+        }
+        guard !parsedLegs.isEmpty else { return nil }
+        for idx in parsedLegs.indices where parsedLegs[idx].mode == .walk {
+            let prevEnd = idx > 0 ? (parsedLegs[idx - 1].alightingStop?.location ?? parsedLegs[idx - 1].polyline.last ?? origin) : origin
+            let nextStart = idx < parsedLegs.count - 1 ? (parsedLegs[idx + 1].boardingStop?.location ?? parsedLegs[idx + 1].polyline.first ?? destination) : destination
+            if parsedLegs[idx].polyline.isEmpty {
+                parsedLegs[idx].polyline = [prevEnd, nextStart]
+            } else {
+                if let f = parsedLegs[idx].polyline.first, GeoMath.distanceMeters(from: f, to: prevEnd) > 20 {
+                    parsedLegs[idx].polyline.insert(prevEnd, at: 0)
+                }
+                if let l = parsedLegs[idx].polyline.last, GeoMath.distanceMeters(from: l, to: nextStart) > 20 {
+                    parsedLegs[idx].polyline.append(nextStart)
+                }
+            }
+        }
+        let transfers = max(0, parsedLegs.filter { $0.mode.isTransit }.count - 1)
+        return TransitItinerary(
+            id: "gmaps-\(index)",
+            source: "Google Maps Live",
+            durationSeconds: durSec > 0 ? durSec : parsedLegs.reduce(0) { $0 + $1.durationSeconds },
+            distanceMeters: distM > 0 ? distM : parsedLegs.reduce(0) { $0 + $1.distanceMeters },
+            transfers: transfers,
+            startEpochSec: startEpoch,
+            endEpochSec: endEpoch,
+            fareText: fareText,
+            frequencyText: freqText,
+            isRealTime: parsedLegs.contains { $0.isRealTime },
+            legs: parsedLegs
+        )
+    }
+
+    private func extractGooglePreviewCoord(_ elem: Any?) -> GeoPoint? {
+        guard let arr = elem as? [Any],
+              let lat = (arr[safeIndex: 2] as? NSNumber)?.doubleValue,
+              let lon = (arr[safeIndex: 3] as? NSNumber)?.doubleValue else { return nil }
+        return GeoPoint(latitude: lat, longitude: lon)
+    }
+
+    private func mapGoogleModeDesc(_ desc: String) -> TransitLegMode {
+        let lower = desc.lowercased()
+        if lower.contains("light rail") || lower.contains("tram") || lower.contains("streetcar") { return .tram }
+        if lower.contains("subway") || lower.contains("metro") || lower.contains("underground") { return .subway }
+        if lower.contains("train") || lower.contains("rail") { return .rail }
+        if lower.contains("ferry") { return .ferry }
+        return .bus
+    }
+}
+
+private extension Array {
+    subscript(safeIndex index: Int) -> Element? {
+        indices.contains(index) ? self[index] : nil
     }
 }

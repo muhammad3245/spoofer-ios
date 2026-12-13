@@ -46,7 +46,9 @@ struct RootView: View {
 
 struct StatusBarView: View {
     @EnvironmentObject private var session: SpoofSession
+    @EnvironmentObject private var pairing: PairingStore
     @ObservedObject private var tzWatch = TimeZoneWatch.shared
+    @ObservedObject private var nwMonitor = NetworkMonitor.shared
     @Environment(\.scenePhase) private var scenePhase
 
     @State private var tunnelConnected = LocalDevVPN.isConnected
@@ -127,6 +129,44 @@ struct StatusBarView: View {
                 } else {
                     statusContent
                 }
+            }
+
+            if session.status == .active {
+                HStack(spacing: 8) {
+                    Image(systemName: nwMonitor.transport == .cellular ? "antenna.radiowaves.left.and.right" : "checkmark.shield.fill")
+                        .foregroundStyle(LocusTheme.statusGood)
+                    Text(
+                        nwMonitor.transport == .cellular
+                        ? "Active on Cellular — keep session open (don't tap Stop)"
+                        : "Tunnel Warm & Ready — safe to switch off Wi-Fi for Cellular"
+                    )
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    Spacer()
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .locusGlass(.clear, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            } else if session.status == .idle && tunnelConnected && pairing.hasPairingFile && nwMonitor.transport == .wifi {
+                Button {
+                    session.warmTunnelOnWiFi(pairing: pairing)
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "wifi.circle.fill")
+                            .foregroundStyle(LocusTheme.accent)
+                        Text("On Wi-Fi — Tap to Warm Tunnel before switching to Cellular")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.primary)
+                        Spacer()
+                        Image(systemName: "bolt.fill")
+                            .font(.caption2)
+                            .foregroundStyle(LocusTheme.accent)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                    .locusGlass(.interactive, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+                .buttonStyle(.plain)
             }
 
             if tzWatch.showsNotice, let zone = tzWatch.changedTo {
