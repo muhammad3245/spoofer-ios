@@ -1,3 +1,4 @@
+import CoreLocation
 import SpooferProCore
 import SwiftUI
 import UniformTypeIdentifiers
